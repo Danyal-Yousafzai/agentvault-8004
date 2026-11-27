@@ -1,0 +1,47 @@
+{
+  "agent": "0xC669B30672dB03D1A6931eEeFA14f21Ec4c0c5bb",
+  "chainId": 43113,
+  "deployBlock": 61729104,
+  "identityRegistry": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+  "network": "avalanche-fuji",
+  "owner": "0x4Bc2a991189c8426B1285fC2D6A692831135AFd3",
+  "reputationRegistry": "0x8004B663056A597Dffe9eCcC1965A193B7388713",
+  "usdc": "0x5425890298aed601595a70AB815c96711a31Bc65",
+  "vaultA": "0xA0D7688FEF3b9340AEbBB49bA1da14CD3b82764e",
+  "vaultB": "0x8B099d8030f4E6990599ab197c3EAEae526c9b94",
+  "vaultRegistry": "0x70e69C4013FD81136BCBdb7585ED707ab8207468",
+  "merchants": {
+    "good": {
+      "agentId": 369,
+      "wallet": "0x9b1Bdf502875C4382ec2cD437c44fe1f8eFE01E1",
+      "agentURI": "https://agentvault.local/merchants/psx.json",
+      "registerTx": "https://testnet.snowtrace.io/tx/0xf8bbd6e0d685b57ed6eec9515c7b54971bd6d24c36282ec95e096e9ad2dcc038"
+    },
+    "rogue": {
+      "agentId": 370,
+      "wallet": "0xfFf7A70bfA5fF39125FceD4A3A975F5593E592b0",
+      "agentURI": "https://agentvault.local/merchants/rogue.json",
+      "registerTx": "https://testnet.snowtrace.io/tx/0x729f703cc7408929e4b7a3c5c5c83e8d7c376f65fe3cbe0cf18b653afa3a1e92"
+    }
+  },
+  "wallets": {
+    "owner": "0x4Bc2a991189c8426B1285fC2D6A692831135AFd3",
+    "agent": "0xC669B30672dB03D1A6931eEeFA14f21Ec4c0c5bb",
+    "good_merchant": "0x9b1Bdf502875C4382ec2cD437c44fe1f8eFE01E1",
+    "rogue_merchant": "0xfFf7A70bfA5fF39125FceD4A3A975F5593E592b0"
+  },
+  "balances": {
+    "vaultA": "$1.00 USDC",
+    "vaultB": "$0.25 USDC"
+  },
+  "snowtrace": {
+    "vaultRegistry": "https://testnet.snowtrace.io/address/0x70e69C4013FD81136BCBdb7585ED707ab8207468",
+    "vaultA": "https://testnet.snowtrace.io/address/0xA0D7688FEF3b9340AEbBB49bA1da14CD3b82764e",
+    "vaultB": "https://testnet.snowtrace.io/address/0x8B099d8030f4E6990599ab197c3EAEae526c9b94",
+    "identityRegistry": "https://testnet.snowtrace.io/address/0x8004A818BFB912233c491871b3d84c89A494BD9e",
+    "reputationRegistry": "https://testnet.snowtrace.io/address/0x8004B663056A597Dffe9eCcC1965A193B7388713",
+    "usdc": "https://testnet.snowtrace.io/address/0x5425890298aed601595a70AB815c96711a31Bc65",
+    "goodMerchant": "https://testnet.snowtrace.io/address/0x9b1Bdf502875C4382ec2cD437c44fe1f8eFE01E1",
+    "rogueMerchant": "https://testnet.snowtrace.io/address/0xfFf7A70bfA5fF39125FceD4A3A975F5593E592b0"
+  }
+}

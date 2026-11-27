@@ -1,0 +1,11 @@
+# Runtime for `uvicorn merchant.server:app` (merchants, dashboard, agent, scripts).
+# Pinned to the versions verified end-to-end on Avalanche Fuji. Cross-platform: no Windows-only packages.
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+web3==7.16.0
+eth-account==0.14.0
+eth-utils==6.0.0
+requests==2.34.2
+httpx==0.29.0
+groq==1.7.0
+python-dotenv==1.2.4

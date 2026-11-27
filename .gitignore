@@ -1,0 +1,27 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.key
+
+# foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+
+# local runtime cache (audit-feed scan progress)
+.cache/
+
+# local editor / assistant config
+.claude/
+.vscode/
+.idea/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# node
+node_modules/
