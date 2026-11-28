@@ -110,6 +110,30 @@ class PaymentError(Exception):
         self.message = message
 
 
+RECEIPT_RETRY_DELAYS_S = (0.5, 0.75, 1.0, 1.0, 1.0)  # up to 5 retries, ~4.25 s total
+
+
+def fetch_receipt(tx_hash: str):
+    """Receipt lookup that tolerates RPC propagation lag.
+
+    The agent's own wait_for_transaction_receipt can succeed on one backend node while this lookup lands on another
+    that hasn't indexed the block yet (load-balanced RPCs, or our failover provider switching endpoints). A single
+    TransactionNotFound used to become a false "402: payment tx not found" for a payment that was already on-chain.
+    Returns the receipt, or None if it still isn't visible after the retries.
+    """
+    w3 = chain.w3()
+    for delay in (0.0, *RECEIPT_RETRY_DELAYS_S):
+        if delay:
+            time.sleep(delay)
+        try:
+            receipt = w3.eth.get_transaction_receipt(tx_hash)
+        except TransactionNotFound:
+            continue
+        if receipt is not None:
+            return receipt
+    return None
+
+
 def verify_payment(header: str, merchant: str, merchant_id: int, pay_to: str) -> dict:
     """The 4 settlement checks (see README). Raises PaymentError; on success marks the challenge used."""
     try:
@@ -130,11 +154,9 @@ def verify_payment(header: str, merchant: str, merchant_id: int, pay_to: str) ->
     if time.time() > ch["expiresAt"]:
         raise PaymentError(402, "challenge expired")
 
-    w3 = chain.w3()
-    try:
-        receipt = w3.eth.get_transaction_receipt(tx_hash)
-    except TransactionNotFound as e:
-        raise PaymentError(402, "payment tx not found / not yet mined") from e
+    receipt = fetch_receipt(tx_hash)
+    if receipt is None:
+        raise PaymentError(402, "payment tx not found / not yet mined")
     if receipt["status"] != 1:
         raise PaymentError(402, "payment tx reverted")
 

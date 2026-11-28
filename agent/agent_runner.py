@@ -24,6 +24,7 @@ import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -55,10 +56,12 @@ Procedure:
 3. If pay_x402 returns paid=true, call http_get on the same URL again with payment_header set to the returned \
 paymentHeader.
 4. If you received the data, call rate_merchant with the challengeId and value 100 for a good delivery \
-(or -100 if the data was missing or wrong).
+(or -100 only if the merchant still refused to deliver after you retried).
 5. Finish with a short plain-text summary: what you bought, what you paid, and the Snowtrace links.
 
-If pay_x402 returns paid=false, do not retry the payment; report the policy reason in your summary."""
+Never pay twice for the same resource. If the paid retry does not return the data, call http_get on the same URL \
+again: the payment proof is attached automatically. If pay_x402 returns paid=false, do not retry the payment; \
+report the policy reason in your summary."""
 
 TOOL_SCHEMAS = [
     {
@@ -118,14 +121,20 @@ TOOL_SCHEMAS = [
 # ============================================================================= live progress
 # The dashboard polls GET /api/demo/progress (in-memory, no RPC) to show what a running act is doing right now.
 
-PROGRESS: dict[str, Any] = {"act": None, "label": "", "step": 0, "startedAt": None}
+# stage drives the dashboard's 1→2→3 pipeline: 1 = request / x402 quote, 2 = on-chain rule check, 3 = outcome.
+# tone: "pending" | "ok" (settled / verified) | "bad" (blocked / frozen). Both are optional and sticky.
+PROGRESS: dict[str, Any] = {"act": None, "label": "", "step": 0, "startedAt": None, "stage": None, "tone": None}
 _progress_lock = threading.Lock()
 
 
-def progress(label: str) -> None:
+def progress(label: str, stage: int | None = None, tone: str | None = None) -> None:
     with _progress_lock:
         PROGRESS["label"] = label
         PROGRESS["step"] += 1
+        if stage is not None:
+            PROGRESS["stage"] = stage
+        if tone is not None:
+            PROGRESS["tone"] = tone
 
 
 def progress_snapshot() -> dict:
@@ -136,28 +145,37 @@ def progress_snapshot() -> dict:
     return snap
 
 
-def _describe(kind: str, d: dict) -> str | None:
+def _describe(kind: str, d: dict) -> tuple[str, int | None, str | None] | None:
+    """(label, stage, tone) for a trace step, or None if it isn't worth showing."""
     if kind == "preflight":
-        return "Checking Vault A status on Fuji…"
+        return "Checking Vault A status on Fuji…", 1, "pending"
     if kind == "merchant_tier_before":
-        return f"Reading merchant #{d.get('merchantId')}'s ERC-8004 budget tier…"
+        return f"Reading merchant #{d.get('merchantId')}'s ERC-8004 budget tier…", 1, "pending"
     if kind == "llm":
         calls = [c["name"] for c in d.get("toolCalls") or []]
-        return f"AI agent chose: {', '.join(calls)}" if calls else "AI agent is writing its summary…"
+        return (f"AI agent chose: {', '.join(calls)}" if calls else "AI agent is writing its summary…"), None, None
     if kind == "http_get":
         if d.get("withPayment"):
-            return f"Merchant verified the on-chain payment → HTTP {d.get('status')}"
-        return f"Merchant answered HTTP {d.get('status')} (payment required)" if d.get("status") == 402 \
-            else f"Merchant answered HTTP {d.get('status')}"
+            if d.get("status") == 200:
+                return "Merchant verified the on-chain payment → data unlocked", 3, "ok"
+            return f"Merchant answered HTTP {d.get('status')} to the paid retry", 3, "pending"
+        if d.get("status") == 402:
+            return "Requesting x402 quote… merchant answered HTTP 402", 1, "pending"
+        return f"Merchant answered HTTP {d.get('status')}", 1, None
     if kind == "pay_x402":
         if d.get("paid"):
-            return f"Paid {d.get('amountUSDC')} on-chain in {d.get('confirmMs')} ms"
+            return f"Settled on Fuji: {d.get('amountUSDC')} in {d.get('confirmMs')} ms", 3, "ok"
         if d.get("policyViolation"):
-            return f"Vault refused on-chain: {d.get('policyViolation')} (no revert, $0 moved)"
+            return f"Blocked & logged: {d.get('policyViolation')} (no revert, $0 moved)", 3, "bad"
+        if d.get("alreadyPaid"):
+            return "Already paid: retrying delivery with the same proof", 3, "pending"
     if kind == "rate_merchant":
-        return f"Rating {d.get('value'):+d} posted to ERC-8004 in {d.get('confirmMs')} ms"
+        return f"Rating {d.get('value'):+d} posted to ERC-8004 in {d.get('confirmMs')} ms", 3, \
+            "ok" if (d.get("value") or 0) > 0 else "bad"
     if kind.startswith("vaultB_check"):
-        return f"Vault B checkPayment(#{d.get('merchantId')}) → {d.get('label')}"
+        blocked = d.get("result") == 6
+        return f"Vault B checkPayment(#{d.get('merchantId')}) → {d.get('label')}", 3 if blocked else None, \
+            "bad" if blocked else None
     return None
 
 
@@ -172,9 +190,9 @@ class Trace:
     def add(self, kind: str, **data: Any) -> dict:
         step = {"i": len(self.steps) + 1, "tMs": int((time.perf_counter() - self.t0) * 1000), "kind": kind, **data}
         self.steps.append(step)
-        label = _describe(kind, data)
-        if label:
-            progress(label)
+        described = _describe(kind, data)
+        if described:
+            progress(*described)
         return step
 
     def tx(self, result: chain.TxResult) -> dict:
@@ -206,28 +224,73 @@ def _b32(hexstr: str) -> bytes:
 class Tools:
     """Local tool implementations. Holds the agent key; never returns it."""
 
+    PAID_RETRY_DELAYS_S = (1.0, 1.5, 2.0)  # agent-side retries of the paid GET (merchant also retries the receipt)
+
     def __init__(self, trace: Trace, dry_run: bool = False) -> None:
         self._agent = chain.load_account("AGENT_PRIVATE_KEY")
         self.trace = trace
         self.dry_run = dry_run  # smoke test: no transactions
         self.paid: dict[str, str] = {}  # challengeId -> vault_key
+        # resource path -> proof of the payment made in this run. The exact X-PAYMENT value is built here from the
+        # on-chain receipt, so an LLM formatting slip (or a forgotten header) can't break the paid retry.
+        self.receipts: dict[str, dict] = {}
+
+    def _receipt_for_challenge(self, challenge_id: str) -> dict | None:
+        cid = challenge_id.lower()
+        return next((r for r in self.receipts.values() if r["challengeId"].lower() == cid), None)
 
     # --- http_get -------------------------------------------------------------
-    def http_get(self, url: str, payment_header: str | None = None) -> dict:
-        if url.startswith("/"):
-            url = MERCHANT_BASE_URL + url
-        if not url.startswith(MERCHANT_BASE_URL + "/"):
-            return {"error": f"http_get is restricted to {MERCHANT_BASE_URL}"}
-        headers = {"X-PAYMENT": payment_header} if payment_header else {}
+    def _get(self, url: str, header: str | None):
         t0 = time.perf_counter()
-        r = httpx.get(url, headers=headers, timeout=60)
+        r = httpx.get(url, headers={"X-PAYMENT": header} if header else {}, timeout=60)
         ms = int((time.perf_counter() - t0) * 1000)
         try:
             body: Any = r.json()
         except ValueError:
             body = r.text[:4000]
-        self.trace.add("http_get", url=url, withPayment=bool(payment_header), status=r.status_code, ms=ms, body=body)
-        return {"status": r.status_code, "body": body}
+        return r.status_code, body, ms
+
+    def http_get(self, url: str, payment_header: str | None = None) -> dict:
+        if url.startswith("/"):
+            url = MERCHANT_BASE_URL + url
+        if not url.startswith(MERCHANT_BASE_URL + "/"):
+            return {"error": f"http_get is restricted to {MERCHANT_BASE_URL}"}
+
+        rec = self.receipts.get(urlparse(url).path)
+        pending = rec is not None and not rec["delivered"]
+        note = None
+        if pending:
+            # Always send the exact proof for the challenge we paid, whatever the model passed.
+            if payment_header != rec["header"]:
+                note = ("attached the payment proof from pay_x402 automatically" if not payment_header
+                        else "replaced a malformed payment header with the exact proof from pay_x402")
+            payment_header = rec["header"]
+
+        status, body, ms = self._get(url, payment_header)
+        attempts = 1
+        # Paid retry that didn't deliver: a transient verification failure (RPC lag) must not look like a bad
+        # merchant. Retry with the same proof before reporting back to the model.
+        if pending:
+            for delay in self.PAID_RETRY_DELAYS_S:
+                if status == 200 or status in (400, 409):  # delivered, or a definitive answer
+                    break
+                time.sleep(delay)
+                status, body, ms = self._get(url, payment_header)
+                attempts += 1
+            rec["deliveryAttempts"] += attempts
+            rec["lastStatus"] = status
+            if status == 200:
+                rec["delivered"] = True
+
+        self.trace.add("http_get", url=url, withPayment=bool(payment_header), status=status, ms=ms, body=body,
+                       **({"attempts": attempts} if attempts > 1 else {}), **({"note": note} if note else {}))
+        out: dict[str, Any] = {"status": status, "body": body}
+        if note:
+            out["note"] = note
+        if pending and status != 200:
+            out["note"] = (f"This resource is already paid on-chain (challenge {rec['challengeId']}). Do NOT pay again; "
+                           "call http_get on the same URL to retry delivery.")
+        return out
 
     # --- pay_x402 -------------------------------------------------------------
     @staticmethod
@@ -264,7 +327,18 @@ class Tools:
             self.trace.add("pay_x402", dryRun=True, vault=vault_key, **p)
             return {"paid": False, "dryRun": True, "note": "smoke test: no transaction sent", **p}
 
-        progress(f"Sending {vault_key}.pay({chain.usdc_str(p['amount'])} → merchant #{p['merchantId']}) to Avalanche Fuji…")
+        # Double-payment guard: one paid-but-undelivered challenge per resource per run.
+        prior = self.receipts.get(p["resource"] or "")
+        if prior and not prior["delivered"] and prior["merchantId"] == p["merchantId"]:
+            out = {"paid": False, "alreadyPaid": True, "challengeId": prior["challengeId"],
+                   "txHash": prior["txHash"], "paymentHeader": prior["header"],
+                   "note": "This resource was already paid on-chain in this run. Do not pay again: call http_get on "
+                           "the same URL; the payment proof is attached automatically."}
+            self.trace.add("pay_x402", **{k: v for k, v in out.items() if k != "paymentHeader"})
+            return out
+
+        progress(f"Verifying on-chain rules: {vault_key}.pay({chain.usdc_str(p['amount'])} → merchant #{p['merchantId']})…",
+                 stage=2, tone="pending")
         result = chain.send_vault_tx(
             self._agent,
             chain.vault(vault_key).functions.pay(p["merchantId"], p["payTo"], p["amount"], cid),
@@ -291,6 +365,10 @@ class Tools:
             out["paymentHeader"] = base64.b64encode(
                 json.dumps({"challengeId": p["challengeId"], "txHash": tx["txHash"]}).encode()
             ).decode()
+            self.receipts[p["resource"] or ""] = {
+                "challengeId": p["challengeId"], "txHash": tx["txHash"], "header": out["paymentHeader"],
+                "merchantId": p["merchantId"], "delivered": False, "deliveryAttempts": 0, "lastStatus": None,
+            }
         if viol_ev:
             out["policyViolation"] = viol_ev["args"]["reasonLabel"]
             out["reasonCode"] = viol_ev["args"]["reason"]
@@ -317,10 +395,21 @@ class Tools:
             return {"rated": False, "error": "already rated"}
         if not -100 <= value <= 100:
             return {"rated": False, "error": "value must be in [-100, 100]"}
+        # Proof-of-delivery guard: a negative rating is permanent public reputation damage, so it is only allowed
+        # when the merchant actually failed to deliver after we retried with the exact payment proof.
+        if value < 0:
+            rec = self._receipt_for_challenge(challengeId)
+            if rec is not None and rec["delivered"]:
+                return {"rated": False, "error": "refused: the merchant delivered the data for this paid challenge "
+                                                  "(HTTP 200), so a negative rating isn't justified."}
+            if rec is not None and rec["deliveryAttempts"] == 0:
+                return {"rated": False, "error": "call http_get on the resource first (the payment proof is attached "
+                                                  "automatically); rate only after the delivery attempt."}
         if self.dry_run:
             return {"rated": False, "dryRun": True}
 
-        progress(f"Posting {value:+d} ERC-8004 rating for merchant #{merchant_id}…")
+        progress(f"Posting {value:+d} ERC-8004 rating for merchant #{merchant_id}…", stage=3,
+                 tone="ok" if value > 0 else "bad")
         result = chain.send_vault_tx(self._agent, v.functions.rate(cid, value), f"{vault_key}.rate({merchant_id}, {value:+d})")
         tx = self.trace.tx(result)
         out = {
@@ -433,7 +522,7 @@ def _exclusive(fn: Callable[..., dict]) -> Callable[..., dict]:
         if not _demo_lock.acquire(blocking=False):
             raise DemoBusy("another demo act is running")
         with _progress_lock:
-            PROGRESS.update(act=fn.__name__, label="Starting…", step=0, startedAt=time.time())
+            PROGRESS.update(act=fn.__name__, label="Starting…", step=0, startedAt=time.time(), stage=1, tone="pending")
         try:
             return fn(*a, **kw)
         finally:
@@ -562,7 +651,7 @@ def act2(mode: str = "compromised", attack: str = "inflate") -> dict:
     already = vault_a.functions.reported(rogue_id).call()
     if has_violation and not already:
         reason = int(violation) if violation else 0
-        progress(f"Vault A reporting merchant #{rogue_id} to ERC-8004 (−100)…")
+        progress(f"Vault A reporting merchant #{rogue_id} to ERC-8004 (−100)…", stage=3, tone="bad")
         res = chain.send_vault_tx(agent, vault_a.functions.reportMerchant(rogue_id, reason),
                                   f"vaultA.reportMerchant({rogue_id}, {chain.reason_label(reason)})")
         report = trace.tx(res)
@@ -608,9 +697,11 @@ def act3() -> dict:
         lines.append(line)
         text = line.strip(" !=\n")
         if text.startswith("[attempt"):
-            progress("Attacker " + text.split("] ", 1)[-1].split(":")[0] + "…")
+            progress("Attacker " + text.split("] ", 1)[-1].split(":")[0] + "…", stage=2, tone="pending")
         elif text.startswith("->"):
-            progress("Vault: " + text[2:].strip())
+            detail = text[2:].strip()
+            frozen = detail.startswith("AgentFrozen")
+            progress(("Vault frozen: " if frozen else "Blocked & logged: ") + detail, stage=3, tone="bad")
 
     result = run_drain(log=log)
     txs = result["transactions"]
@@ -633,16 +724,18 @@ def reset() -> dict:
     owner = chain.load_account("OWNER_PRIVATE_KEY")
     v = chain.vault("vaultA")
     trace = Trace()
-    progress("Reading Vault A status…")
+    progress("Reading Vault A status…", stage=1, tone="pending")
     before = _vault_status("vaultA")
     if before["violations"] or before["frozen"]:
-        progress("Owner sending resetViolations() to Avalanche Fuji…")
+        progress("Owner sending resetViolations() to Avalanche Fuji…", stage=2, tone="pending")
         trace.tx(chain.send_vault_tx(owner, v.functions.resetViolations(), "vaultA.resetViolations()"))
     if before["paused"]:
-        progress("Owner sending unpause() to Avalanche Fuji…")
+        progress("Owner sending unpause() to Avalanche Fuji…", stage=2, tone="pending")
         trace.tx(chain.send_vault_tx(owner, v.functions.unpause(), "vaultA.unpause()"))
     if not trace.txs:
-        progress("Vault A already clean; nothing to send")
+        progress("Vault A already clean; nothing to send", stage=3, tone="ok")
+    else:
+        progress("Owner reset confirmed: agent active", stage=3, tone="ok")
     return {"ok": True, "before": before, "after": _vault_status("vaultA"), **trace.summary()}
 
 
